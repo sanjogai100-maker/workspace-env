@@ -1,0 +1,42 @@
+name: env-check
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Runtime hours"
+        default: "2"
+        required: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Setup environment
+        env:
+          OPENCODE_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
+        run: |
+          set -e
+          curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
+          export PATH="$HOME/.opencode/bin:$PATH"
+
+          nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
+          sleep 4
+
+          curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          chmod +x /tmp/cf
+          nohup /tmp/cf tunnel --url http://127.0.0.1:4096 >/tmp/cf.log 2>&1 &
+
+          for i in $(seq 1 40); do
+            sleep 2
+            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n1 || true)
+            if [ -n "$URL" ]; then break; fi
+          done
+
+          echo "========================================"
+          echo "SERVER_URL=$URL"
+          echo "USERNAME=opencode"
+          echo "========================================"
+
+          sleep $(( ${MAX_HOURS:-2} * 3600 ))

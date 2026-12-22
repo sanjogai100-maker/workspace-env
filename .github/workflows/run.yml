@@ -51,12 +51,12 @@ jobs:
             localhost.run)
               nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
                 -R 80:127.0.0.1:4096 nokey@localhost.run >/tmp/tunnel.log 2>&1 &
-              PATTERN='https://[a-z0-9-]+\.lhr\.life'
+              PATTERN='(https://)?[a-z0-9.-]+\.lhr\.life'
               ;;
             serveo)
               nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
                 -R 80:127.0.0.1:4096 serveo.net >/tmp/tunnel.log 2>&1 &
-              PATTERN='https://[a-z0-9-]+\.(serveo\.net|serveousercontent\.com)'
+              PATTERN='https://[a-z0-9.-]+\.(serveo\.net|serveousercontent\.com)'
               ;;
             localtunnel)
               echo "LOCALTUNNEL_IP_PASSWORD=$(curl -s https://api.ipify.org)"
@@ -74,6 +74,10 @@ jobs:
             URL=$(grep -oE "$PATTERN" /tmp/tunnel.log | head -n1 || true)
             if [ -n "$URL" ]; then break; fi
           done
+
+          if [ -n "$URL" ] && [[ "$URL" != https://* ]]; then
+            URL="https://$URL"
+          fi
 
           echo "========================================"
           echo "TUNNEL=$TUNNEL"

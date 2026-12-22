@@ -4,8 +4,23 @@ on:
     inputs:
       hours:
         description: "Runtime hours"
+        type: choice
         default: "2"
-        required: false
+        options:
+          - "1"
+          - "2"
+          - "3"
+          - "4"
+          - "5"
+      tunnel:
+        description: "Tunnel provider"
+        type: choice
+        default: "cloudflare"
+        options:
+          - cloudflare
+          - localhost.run
+          - serveo
+          - localtunnel
 
 jobs:
   run:
@@ -16,6 +31,7 @@ jobs:
         env:
           OPENCODE_PASSWORD: ${{ secrets.APP_PASSWORD }}
           MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
+          TUNNEL: ${{ github.event.inputs.tunnel || 'cloudflare' }}
         run: |
           set -e
           curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
@@ -24,19 +40,51 @@ jobs:
           nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
           sleep 4
 
-          curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-          chmod +x /tmp/cf
-          nohup /tmp/cf tunnel --url http://127.0.0.1:4096 >/tmp/cf.log 2>&1 &
+          URL=""
+          case "$TUNNEL" in
+            cloudflare)
+              curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+              chmod +x /tmp/cf
+              nohup /tmp/cf tunnel --url http://127.0.0.1:4096 >/tmp/tunnel.log 2>&1 &
+              PATTERN='https://[a-z0-9-]+\.trycloudflare\.com'
+              ;;
+            localhost.run)
+              nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+                -R 80:127.0.0.1:4096 nokey@localhost.run >/tmp/tunnel.log 2>&1 &
+              PATTERN='https://[a-z0-9-]+\.lhr\.life'
+              ;;
+            serveo)
+              nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+                -R 80:127.0.0.1:4096 serveo.net >/tmp/tunnel.log 2>&1 &
+              PATTERN='https://[a-z0-9-]+\.(serveo\.net|serveousercontent\.com)'
+              ;;
+            localtunnel)
+              echo "LOCALTUNNEL_IP_PASSWORD=$(curl -s https://api.ipify.org)"
+              nohup npx -y localtunnel --port 4096 >/tmp/tunnel.log 2>&1 &
+              PATTERN='https://[a-z0-9-]+\.loca\.lt'
+              ;;
+            *)
+              echo "ERROR: Unknown tunnel '$TUNNEL'"
+              exit 1
+              ;;
+          esac
 
           for i in $(seq 1 40); do
             sleep 2
-            URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/cf.log | head -n1 || true)
+            URL=$(grep -oE "$PATTERN" /tmp/tunnel.log | head -n1 || true)
             if [ -n "$URL" ]; then break; fi
           done
 
           echo "========================================"
+          echo "TUNNEL=$TUNNEL"
           echo "SERVER_URL=$URL"
           echo "USERNAME=opencode"
           echo "========================================"
+
+          if [ -z "$URL" ]; then
+            echo "Tunnel failed to print URL. Last log lines:"
+            tail -n 30 /tmp/tunnel.log || true
+            exit 1
+          fi
 
           sleep $(( ${MAX_HOURS:-2} * 3600 ))

@@ -18,7 +18,8 @@ on:
         default: "cloudflare"
         options:
           - cloudflare
-          - localhost.run
+          - tailscale
+          - ngrok
           - serveo
           - localtunnel
 
@@ -30,6 +31,8 @@ jobs:
       - name: Setup environment
         env:
           OPENCODE_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
           MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
           TUNNEL: ${{ github.event.inputs.tunnel || 'cloudflare' }}
         run: |
@@ -37,47 +40,95 @@ jobs:
           curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
           export PATH="$HOME/.opencode/bin:$PATH"
 
-          nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
-          sleep 4
+          start_opencode() {
+            pkill -f "opencode serve" || true
+            nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
+            for i in $(seq 1 20); do
+              sleep 1
+              CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:4096 || true)
+              if [ "$CODE" != "000" ]; then return 0; fi
+            done
+            echo "WARNING: opencode did not respond on :4096 yet (check /tmp/oc.log)"
+            tail -n 20 /tmp/oc.log || true
+          }
+
+          start_cloudflare() {
+            if [ ! -x /tmp/cf ]; then
+              curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+              chmod +x /tmp/cf
+            fi
+            for attempt in 1 2 3; do
+              pkill -f "/tmp/cf tunnel" || true
+              : >/tmp/tunnel.log
+              nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >/tmp/tunnel.log 2>&1 &
+              URL=""
+              for i in $(seq 1 30); do
+                sleep 2
+                URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -n1 || true)
+                if [ -n "$URL" ]; then
+                  CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "$URL" || true)
+                  if [ "$CODE" != "000" ]; then return 0; fi
+                fi
+              done
+              echo "Attempt $attempt: DNS not ready for ${URL:-<none>}, retrying..."
+            done
+            return 1
+          }
+
+          start_opencode
 
           URL=""
           case "$TUNNEL" in
             cloudflare)
-              curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-              chmod +x /tmp/cf
-              nohup /tmp/cf tunnel --url http://127.0.0.1:4096 >/tmp/tunnel.log 2>&1 &
-              PATTERN='https://[a-z0-9-]+\.trycloudflare\.com'
+              start_cloudflare || true
               ;;
-            localhost.run)
-              nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -R 80:127.0.0.1:4096 nokey@localhost.run >/tmp/tunnel.log 2>&1 &
-              PATTERN='(https://)?[a-z0-9.-]+\.lhr\.life'
+            tailscale)
+              if [ -z "$TAILSCALE_AUTHKEY" ]; then
+                echo "ERROR: Add TAILSCALE_AUTHKEY to repo Actions secrets first."
+                exit 1
+              fi
+              curl -fsSL https://tailscale.com/install.sh | sh >/dev/null 2>&1
+              sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="opencode-runner"
+              TS_IP=$(tailscale ip -4 | head -n1)
+              URL="http://${TS_IP}:4096"
+              ;;
+            ngrok)
+              if [ -z "$NGROK_AUTHTOKEN" ]; then
+                echo "ERROR: Add NGROK_AUTHTOKEN to repo Actions secrets first."
+                exit 1
+              fi
+              curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz | tar -xz -C /tmp
+              /tmp/ngrok config add-authtoken "$NGROK_AUTHTOKEN" >/dev/null 2>&1
+              nohup /tmp/ngrok http 4096 --log=stdout >/tmp/tunnel.log 2>&1 &
+              for i in $(seq 1 30); do
+                sleep 2
+                URL=$(grep -oE 'https://[a-z0-9.-]+\.ngrok-free\.(app|dev)' /tmp/tunnel.log | head -n1 || true)
+                if [ -n "$URL" ]; then break; fi
+              done
               ;;
             serveo)
               nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
                 -R 80:127.0.0.1:4096 serveo.net >/tmp/tunnel.log 2>&1 &
-              PATTERN='https://[a-z0-9.-]+\.(serveo\.net|serveousercontent\.com)'
+              for i in $(seq 1 40); do
+                sleep 2
+                URL=$(grep -oE 'https://[a-z0-9.-]+\.(serveo\.net|serveousercontent\.com)' /tmp/tunnel.log | head -n1 || true)
+                if [ -n "$URL" ]; then break; fi
+              done
               ;;
             localtunnel)
               echo "LOCALTUNNEL_IP_PASSWORD=$(curl -s https://api.ipify.org)"
               nohup npx -y localtunnel --port 4096 >/tmp/tunnel.log 2>&1 &
-              PATTERN='https://[a-z0-9-]+\.loca\.lt'
+              for i in $(seq 1 40); do
+                sleep 2
+                URL=$(grep -oE 'https://[a-z0-9-]+\.loca\.lt' /tmp/tunnel.log | head -n1 || true)
+                if [ -n "$URL" ]; then break; fi
+              done
               ;;
             *)
               echo "ERROR: Unknown tunnel '$TUNNEL'"
               exit 1
               ;;
           esac
-
-          for i in $(seq 1 40); do
-            sleep 2
-            URL=$(grep -oE "$PATTERN" /tmp/tunnel.log | head -n1 || true)
-            if [ -n "$URL" ]; then break; fi
-          done
-
-          if [ -n "$URL" ] && [[ "$URL" != https://* ]]; then
-            URL="https://$URL"
-          fi
 
           echo "========================================"
           echo "TUNNEL=$TUNNEL"
@@ -86,9 +137,23 @@ jobs:
           echo "========================================"
 
           if [ -z "$URL" ]; then
-            echo "Tunnel failed to print URL. Last log lines:"
+            echo "Tunnel failed to print a working URL. Last log lines:"
             tail -n 30 /tmp/tunnel.log || true
             exit 1
           fi
 
-          sleep $(( ${MAX_HOURS:-2} * 3600 ))
+          # Keep alive + auto-restart if opencode or cloudflared drops
+          END_TIME=$(( $(date +%s) + ${MAX_HOURS:-2} * 3600 ))
+          while [ "$(date +%s)" -lt "$END_TIME" ]; do
+            if ! pgrep -f "opencode serve" >/dev/null; then
+              echo "[$(date -u +%H:%M:%S)] opencode stopped — restarting..."
+              start_opencode
+            fi
+            if [ "$TUNNEL" = "cloudflare" ] && ! pgrep -f "/tmp/cf tunnel" >/dev/null; then
+              echo "[$(date -u +%H:%M:%S)] cloudflared stopped — restarting..."
+              if start_cloudflare; then
+                echo "NEW_SERVER_URL=$URL"
+              fi
+            fi
+            sleep 15
+          done

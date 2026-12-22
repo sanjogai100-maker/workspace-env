@@ -42,6 +42,7 @@ jobs:
 
           start_opencode() {
             pkill -f "opencode serve" || true
+            sleep 1
             nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
             for i in $(seq 1 20); do
               sleep 1
@@ -57,21 +58,29 @@ jobs:
               curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
               chmod +x /tmp/cf
             fi
-            for attempt in 1 2 3; do
-              pkill -f "/tmp/cf tunnel" || true
-              : >/tmp/tunnel.log
-              nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >/tmp/tunnel.log 2>&1 &
-              URL=""
-              for i in $(seq 1 30); do
-                sleep 2
-                URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' /tmp/tunnel.log | head -n1 || true)
-                if [ -n "$URL" ]; then
-                  CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "$URL" || true)
-                  if [ "$CODE" != "000" ]; then return 0; fi
-                fi
-              done
-              echo "Attempt $attempt: DNS not ready for ${URL:-<none>}, retrying..."
+            pkill -f "/tmp/cf tunnel" || true
+            sleep 2
+            local LOG="/tmp/cf_$(date +%s).log"
+            nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >"$LOG" 2>&1 &
+            URL=""
+            for i in $(seq 1 40); do
+              sleep 2
+              URL=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG" | head -n1 || true)
+              if [ -n "$URL" ] && grep -aq "Registered tunnel connection" "$LOG"; then
+                echo "Tunnel registered: $URL"
+                HOST="${URL#https://}"
+                for j in $(seq 1 15); do
+                  if command -v dig >/dev/null && dig +short @1.1.1.1 "$HOST" | grep -qE '^[0-9.]+$'; then
+                    echo "DNS confirmed via 1.1.1.1 for $HOST"
+                    break
+                  fi
+                  sleep 2
+                done
+                return 0
+              fi
             done
+            echo "Last cloudflared log lines:"
+            tail -n 30 "$LOG" || true
             return 1
           }
 
@@ -99,28 +108,28 @@ jobs:
               fi
               curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz | tar -xz -C /tmp
               /tmp/ngrok config add-authtoken "$NGROK_AUTHTOKEN" >/dev/null 2>&1
-              nohup /tmp/ngrok http 4096 --log=stdout >/tmp/tunnel.log 2>&1 &
+              nohup /tmp/ngrok http 4096 --log=stdout >/tmp/ngrok.log 2>&1 &
               for i in $(seq 1 30); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9.-]+\.ngrok-free\.(app|dev)' /tmp/tunnel.log | head -n1 || true)
+                URL=$(grep -aoE 'https://[a-z0-9.-]+\.ngrok-free\.(app|dev)' /tmp/ngrok.log | head -n1 || true)
                 if [ -n "$URL" ]; then break; fi
               done
               ;;
             serveo)
               nohup ssh -T -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
-                -R 80:127.0.0.1:4096 serveo.net >/tmp/tunnel.log 2>&1 &
+                -R 80:127.0.0.1:4096 serveo.net >/tmp/serveo.log 2>&1 &
               for i in $(seq 1 40); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9.-]+\.(serveo\.net|serveousercontent\.com)' /tmp/tunnel.log | head -n1 || true)
+                URL=$(grep -aoE 'https://[a-z0-9.-]+\.(serveo\.net|serveousercontent\.com)' /tmp/serveo.log | head -n1 || true)
                 if [ -n "$URL" ]; then break; fi
               done
               ;;
             localtunnel)
               echo "LOCALTUNNEL_IP_PASSWORD=$(curl -s https://api.ipify.org)"
-              nohup npx -y localtunnel --port 4096 >/tmp/tunnel.log 2>&1 &
+              nohup npx -y localtunnel --port 4096 >/tmp/lt.log 2>&1 &
               for i in $(seq 1 40); do
                 sleep 2
-                URL=$(grep -oE 'https://[a-z0-9-]+\.loca\.lt' /tmp/tunnel.log | head -n1 || true)
+                URL=$(grep -aoE 'https://[a-z0-9-]+\.loca\.lt' /tmp/lt.log | head -n1 || true)
                 if [ -n "$URL" ]; then break; fi
               done
               ;;
@@ -137,8 +146,7 @@ jobs:
           echo "========================================"
 
           if [ -z "$URL" ]; then
-            echo "Tunnel failed to print a working URL. Last log lines:"
-            tail -n 30 /tmp/tunnel.log || true
+            echo "Tunnel failed to print a working URL."
             exit 1
           fi
 

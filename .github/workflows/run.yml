@@ -18,28 +18,39 @@ on:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 360
+
     steps:
-      - name: Start OpenCode with Cloudflare Tunnel
+      - name: Start OpenCode + Cloudflare tunnel
         env:
-          OPENCODE_PASSWORD: ${{ secrets.APP_PASSWORD }}
+          # opencode serve reads this variable name (NOT OPENCODE_PASSWORD)
+          OPENCODE_SERVER_PASSWORD: ${{ secrets.APP_PASSWORD }}
           MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
         run: |
-          set -e
-          curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
+          set -euo pipefail
           export PATH="$HOME/.opencode/bin:$PATH"
 
+          if [ -z "${OPENCODE_SERVER_PASSWORD:-}" ]; then
+            echo "ERROR: secret APP_PASSWORD is empty. Set it to Anisha@@123." >&2
+            exit 1
+          fi
+
+          curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
+
           start_opencode() {
-            pkill -f "opencode serve" || true
+            pkill -f "opencode serve" 2>/dev/null || true
             sleep 1
-            nohup opencode serve --hostname 0.0.0.0 --port 4096 >/tmp/oc.log 2>&1 &
-            for i in $(seq 1 20); do
+            nohup opencode serve --hostname 127.0.0.1 --port 4096 >/tmp/oc.log 2>&1 &
+            for i in $(seq 1 30); do
               sleep 1
-              CODE=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:4096 || true)
-              if [ "$CODE" != "000" ]; then return 0; fi
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:4096 || true)
+              if [ "$code" != "000" ]; then
+                return 0
+              fi
             done
-            echo "WARNING: opencode did not respond on :4096 yet (check /tmp/oc.log)"
-            tail -n 20 /tmp/oc.log || true
+            echo "ERROR: opencode did not start. Log:" >&2
+            tail -n 30 /tmp/oc.log >&2 || true
+            return 1
           }
 
           start_cloudflare() {
@@ -47,58 +58,88 @@ jobs:
               curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
               chmod +x /tmp/cf
             fi
-            pkill -f "/tmp/cf tunnel" || true
+            pkill -f "/tmp/cf tunnel" 2>/dev/null || true
             sleep 2
-            local LOG="/tmp/cf_$(date +%s).log"
-            nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >"$LOG" 2>&1 &
+            local log="/tmp/cf_$(date +%s%N).log"
+            nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >"$log" 2>&1 &
             URL=""
-            for i in $(seq 1 40); do
+            for i in $(seq 1 45); do
               sleep 2
-              URL=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$LOG" | head -n1 || true)
-              if [ -n "$URL" ] && grep -aq "Registered tunnel connection" "$LOG"; then
+              local candidate
+              candidate=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -n1 || true)
+              if [ -n "$candidate" ] && grep -aq "Registered tunnel connection" "$log"; then
+                URL="$candidate"
                 echo "Tunnel registered: $URL"
-                HOST="${URL#https://}"
-                for j in $(seq 1 15); do
-                  if command -v dig >/dev/null && dig +short @1.1.1.1 "$HOST" | grep -qE '^[0-9.]+$'; then
-                    echo "DNS confirmed via 1.1.1.1 for $HOST"
-                    break
-                  fi
-                  sleep 2
-                done
+                local host="${URL#https://}"
+                if command -v dig >/dev/null 2>&1; then
+                  for j in $(seq 1 15); do
+                    if dig +short @1.1.1.1 "$host" | grep -qE '^[0-9.]+$'; then
+                      echo "DNS confirmed for $host"
+                      break
+                    fi
+                    sleep 2
+                  done
+                fi
                 return 0
               fi
             done
-            echo "Last cloudflared log lines:"
-            tail -n 30 "$LOG" || true
+            echo "ERROR: tunnel did not register. Last log:" >&2
+            tail -n 30 "$log" >&2 || true
+            URL=""
             return 1
           }
 
+          # 1) start opencode
           start_opencode
 
+          # 2) verify the password really works before exposing the tunnel
+          auth_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+            -u "opencode:${OPENCODE_SERVER_PASSWORD}" http://127.0.0.1:4096/ || true)
+          if [ "$auth_code" = "401" ]; then
+            echo "ERROR: opencode rejected opencode:<APP_PASSWORD> with 401." >&2
+            echo "Make sure the secret APP_PASSWORD equals Anisha@@123 exactly." >&2
+            exit 1
+          fi
+          echo "Auth check passed (HTTP $auth_code)"
+
+          # 3) open the tunnel
           URL=""
-          start_cloudflare || true
-
-          echo "========================================"
-          echo "SERVER_URL=$URL"
-          echo "USERNAME=opencode"
-          echo "========================================"
-
-          if [ -z "$URL" ]; then
-            echo "Tunnel failed to print a working URL."
+          if ! start_cloudflare; then
+            echo "ERROR: could not start the Cloudflare tunnel." >&2
             exit 1
           fi
 
-          # Keep alive + auto-restart if opencode or cloudflared drops
-          END_TIME=$(( $(date +%s) + ${MAX_HOURS:-2} * 3600 ))
-          while [ "$(date +%s)" -lt "$END_TIME" ]; do
+          # 4) print the link clearly
+          echo "========================================"
+          echo "OPENCODE IS READY"
+          echo "URL:      $URL"
+          echo "USERNAME: opencode"
+          echo "PASSWORD: (the APP_PASSWORD secret = Anisha@@123)"
+          echo "========================================"
+          echo "::notice title=OpenCode URL::$URL"
+
+          {
+            echo "## OpenCode tunnel"
+            echo ""
+            echo "- **URL:** $URL"
+            echo "- **Username:** \`opencode\`"
+            echo "- **Password:** your \`APP_PASSWORD\` secret"
+            echo ""
+            echo "On iPhone: open the URL in Safari, then enter **opencode** / **Anisha@@123**."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 5) keep alive, restart if either process dies
+          end=$(( $(date +%s) + ${MAX_HOURS:-2} * 3600 - 300 ))
+          while [ "$(date +%s)" -lt "$end" ]; do
             if ! pgrep -f "opencode serve" >/dev/null; then
-              echo "[$(date -u +%H:%M:%S)] opencode stopped — restarting..."
-              start_opencode
+              echo "[$(date -u +%H:%M:%S)] opencode stopped — restarting"
+              start_opencode || true
             fi
             if ! pgrep -f "/tmp/cf tunnel" >/dev/null; then
-              echo "[$(date -u +%H:%M:%S)] cloudflared stopped — restarting..."
+              echo "[$(date -u +%H:%M:%S)] cloudflared stopped — restarting"
               if start_cloudflare; then
                 echo "NEW_SERVER_URL=$URL"
+                echo "::notice title=New OpenCode URL::$URL"
               fi
             fi
             sleep 15

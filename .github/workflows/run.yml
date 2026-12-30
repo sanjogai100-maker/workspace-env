@@ -17,6 +17,7 @@ jobs:
     steps:
       - name: Start OpenCode with OpenTunnel
         env:
+          OPENCODE_PASSWORD: ${{ secrets.APP_PASSWORD }}
           OPENCODE_SERVER_PASSWORD: ${{ secrets.APP_PASSWORD }}
           MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
         run: |
@@ -30,36 +31,28 @@ jobs:
 
           curl -fsSL https://opencode.ai/v2/install | bash >/dev/null 2>&1
 
-          start_opencode() {
-            pkill -f "opencode serve" 2>/dev/null || true
+          # 1) Configure and start the background service.
+          # `opencode pair --remote` uses THIS service, not `opencode serve`.
+          opencode service set password "$OPENCODE_SERVER_PASSWORD"
+          opencode service set hostname 127.0.0.1
+          opencode service start
+
+          for i in $(seq 1 30); do
+            if opencode service status >/dev/null 2>&1; then break; fi
             sleep 1
-            nohup opencode serve --hostname 127.0.0.1 --port 4096 >/tmp/oc.log 2>&1 &
-            for i in $(seq 1 30); do
-              sleep 1
-              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 http://127.0.0.1:4096 || true)
-              if [ "$code" != "000" ]; then
-                return 0
-              fi
-            done
-            echo "ERROR: opencode did not start. Log:" >&2
-            tail -n 30 /tmp/oc.log >&2 || true
-            return 1
-          }
+          done
 
-          start_opencode
-
-          # Verify the password works before exposing the tunnel
+          # Verify the password works on the background service itself
+          SERVICE_URL=$(opencode service status | grep -aoE 'http://[0-9a-fA-F.:]+' | head -n1 || echo "http://127.0.0.1:49374")
           auth_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
-            -u "opencode:${OPENCODE_SERVER_PASSWORD}" http://127.0.0.1:4096/ || true)
-          if [ "$auth_code" = "401" ]; then
-            echo "ERROR: opencode rejected opencode:<APP_PASSWORD> with 401." >&2
-            echo "Make sure the secret APP_PASSWORD equals Anisha@@123 exactly." >&2
+            -u "opencode:${OPENCODE_SERVER_PASSWORD}" "$SERVICE_URL" || true)
+          if [ "$auth_code" = "401" ] || [ "$auth_code" = "000" ]; then
+            echo "ERROR: background service rejected opencode:<APP_PASSWORD> (HTTP $auth_code)." >&2
             exit 1
           fi
-          echo "Auth check passed (HTTP $auth_code)"
+          echo "Local background service auth check passed: HTTP $auth_code ($SERVICE_URL)"
 
-          # Create the OpenTunnel remote address.
-          # --yes is required because GitHub Actions has no interactive terminal.
+          # 2) Create OpenTunnel and mint the one-time pairing link (run ONCE)
           echo "Creating OpenTunnel..."
           PAIR_OUTPUT=$(opencode pair --remote --yes 2>&1) || {
             echo "ERROR: opencode pair --remote failed:" >&2
@@ -68,52 +61,86 @@ jobs:
           }
           echo "$PAIR_OUTPUT"
 
-          # Extract the tunnel URL from the command output
-          URL=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz' | head -n1 || true)
+          # Capture the FULL connect link (including /auth/connect/<code>)
+          PAIR_URL=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz/auth/connect/[A-Za-z0-9._~-]+' | head -n1 || true)
+          BASE_URL=$(echo "$PAIR_URL" | sed -E 's#(/auth/connect/.*)$##')
 
-          if [ -z "$URL" ]; then
+          if [ -z "$BASE_URL" ]; then
+            BASE_URL=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz' | head -n1 || true)
+          fi
+
+          if [ -z "$BASE_URL" ]; then
             echo "ERROR: could not find an opentunnel.xyz URL in the output." >&2
-            echo "Full pair output was:" >&2
-            echo "$PAIR_OUTPUT" >&2
             exit 1
           fi
 
           echo "========================================"
           echo "OPENCODE IS READY (OpenTunnel)"
-          echo "URL:      $URL"
-          echo "USERNAME: opencode"
-          echo "PASSWORD: (the APP_PASSWORD secret = Anisha@@123)"
+          echo "BASE URL:      $BASE_URL"
+          echo "USERNAME:      opencode"
+          echo "PASSWORD:      (APP_PASSWORD secret = Anisha@@123)"
+          if [ -n "$PAIR_URL" ]; then
+            echo "ONE-TIME LINK: $PAIR_URL  (open in Safari within 5 min for 1-click login)"
+          fi
           echo "========================================"
-          echo "::notice title=OpenCode URL::$URL"
+
+          echo "::notice title=OpenCode Base URL::$BASE_URL"
+          if [ -n "$PAIR_URL" ]; then
+            echo "::notice title=OpenCode One-Time Pair Link (valid 5 min)::$PAIR_URL"
+          fi
 
           {
             echo "## OpenCode OpenTunnel"
             echo ""
-            echo "- **URL:** $URL"
+            echo "- **Base URL:** $BASE_URL"
             echo "- **Username:** \`opencode\`"
-            echo "- **Password:** your \`APP_PASSWORD\` secret"
+            echo "- **Password:** \`Anisha@@123\`"
+            if [ -n "$PAIR_URL" ]; then
+              echo "- **One-time connect link (5 min, single-use):** $PAIR_URL"
+            fi
             echo ""
-            echo "On iPhone: open the URL in Safari, then enter **opencode** / **Anisha@@123**."
+            echo "### On iPhone"
+            echo "1. **Fastest:** Open the one-time link in Safari within 5 minutes — it logs you in automatically."
+            echo "2. **Any time:** Open the Base URL in Safari, or add it in the OpenCode iOS app (\`New Server\`) with:"
+            echo "   - Username: \`opencode\`"
+            echo "   - Password: \`Anisha@@123\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # Keep alive; if the tunnel drops, recreate it
+          # 3) Keep alive — do NOT re-pair every 15 seconds
           end=$(( $(date +%s) + ${MAX_HOURS:-2} * 3600 - 300 ))
           while [ "$(date +%s)" -lt "$end" ]; do
-            if ! pgrep -f "opencode serve" >/dev/null; then
-              echo "[$(date -u +%H:%M:%S)] opencode stopped — restarting"
-              start_opencode || true
-            fi
-            # The OpenTunnel connection is managed by the background server.
-            # If it drops, re-running pair --remote usually re-establishes it.
-            if ! pgrep -f "opentunnel" >/dev/null; then
-              echo "[$(date -u +%H:%M:%S)] tunnel may have dropped — re-pairing"
+            if ! opencode service status >/dev/null 2>&1; then
+              echo "[$(date -u +%H:%M:%S)] background service stopped — restarting"
+              opencode service start || true
               PAIR_OUTPUT=$(opencode pair --remote --yes 2>&1 || true)
-              NEW_URL=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz' | head -n1 || true)
-              if [ -n "$NEW_URL" ] && [ "$NEW_URL" != "$URL" ]; then
-                URL="$NEW_URL"
-                echo "NEW_SERVER_URL=$URL"
-                echo "::notice title=New OpenCode URL::$URL"
+              NEW_PAIR=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz/auth/connect/[A-Za-z0-9._~-]+' | head -n1 || true)
+              if [ -n "$NEW_PAIR" ]; then
+                PAIR_URL="$NEW_PAIR"
+                BASE_URL=$(echo "$PAIR_URL" | sed -E 's#(/auth/connect/.*)$##')
+                echo "NEW_BASE_URL=$BASE_URL"
+                echo "NEW_PAIR_URL=$PAIR_URL"
+                echo "::notice title=New OpenCode Base URL::$BASE_URL"
+                echo "::notice title=New One-Time Pair Link::$PAIR_URL"
               fi
+            else
+              code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$BASE_URL" || true)
+              case "$code" in
+                200|301|302|401|403)
+                  ;; # tunnel is alive
+                *)
+                  echo "[$(date -u +%H:%M:%S)] tunnel not responding (HTTP $code) — re-pairing"
+                  PAIR_OUTPUT=$(opencode pair --remote --yes 2>&1 || true)
+                  NEW_PAIR=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz/auth/connect/[A-Za-z0-9._~-]+' | head -n1 || true)
+                  if [ -n "$NEW_PAIR" ]; then
+                    PAIR_URL="$NEW_PAIR"
+                    BASE_URL=$(echo "$PAIR_URL" | sed -E 's#(/auth/connect/.*)$##')
+                    echo "NEW_BASE_URL=$BASE_URL"
+                    echo "NEW_PAIR_URL=$PAIR_URL"
+                    echo "::notice title=New OpenCode Base URL::$BASE_URL"
+                    echo "::notice title=New One-Time Pair Link::$PAIR_URL"
+                  fi
+                  ;;
+              esac
             fi
-            sleep 15
+            sleep 30
           done

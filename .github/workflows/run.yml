@@ -7,13 +7,7 @@ on:
         description: "Runtime hours (1 to 6)"
         type: choice
         default: "2"
-        options:
-          - "1"
-          - "2"
-          - "3"
-          - "4"
-          - "5"
-          - "6"
+        options: ["1", "2", "3", "4", "5", "6"]
 
 jobs:
   run:
@@ -21,9 +15,8 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      - name: Start OpenCode + Cloudflare tunnel
+      - name: Start OpenCode with OpenTunnel
         env:
-          # opencode serve reads this variable name (NOT OPENCODE_PASSWORD)
           OPENCODE_SERVER_PASSWORD: ${{ secrets.APP_PASSWORD }}
           MAX_HOURS: ${{ github.event.inputs.hours || '2' }}
         run: |
@@ -53,46 +46,9 @@ jobs:
             return 1
           }
 
-          start_cloudflare() {
-            if [ ! -x /tmp/cf ]; then
-              curl -fsSL -o /tmp/cf https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
-              chmod +x /tmp/cf
-            fi
-            pkill -f "/tmp/cf tunnel" 2>/dev/null || true
-            sleep 2
-            local log="/tmp/cf_$(date +%s%N).log"
-            nohup /tmp/cf tunnel --protocol http2 --url http://127.0.0.1:4096 >"$log" 2>&1 &
-            URL=""
-            for i in $(seq 1 45); do
-              sleep 2
-              local candidate
-              candidate=$(grep -aoE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -n1 || true)
-              if [ -n "$candidate" ] && grep -aq "Registered tunnel connection" "$log"; then
-                URL="$candidate"
-                echo "Tunnel registered: $URL"
-                local host="${URL#https://}"
-                if command -v dig >/dev/null 2>&1; then
-                  for j in $(seq 1 15); do
-                    if dig +short @1.1.1.1 "$host" | grep -qE '^[0-9.]+$'; then
-                      echo "DNS confirmed for $host"
-                      break
-                    fi
-                    sleep 2
-                  done
-                fi
-                return 0
-              fi
-            done
-            echo "ERROR: tunnel did not register. Last log:" >&2
-            tail -n 30 "$log" >&2 || true
-            URL=""
-            return 1
-          }
-
-          # 1) start opencode
           start_opencode
 
-          # 2) verify the password really works before exposing the tunnel
+          # Verify the password works before exposing the tunnel
           auth_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
             -u "opencode:${OPENCODE_SERVER_PASSWORD}" http://127.0.0.1:4096/ || true)
           if [ "$auth_code" = "401" ]; then
@@ -102,16 +58,28 @@ jobs:
           fi
           echo "Auth check passed (HTTP $auth_code)"
 
-          # 3) open the tunnel
-          URL=""
-          if ! start_cloudflare; then
-            echo "ERROR: could not start the Cloudflare tunnel." >&2
+          # Create the OpenTunnel remote address.
+          # --yes is required because GitHub Actions has no interactive terminal.
+          echo "Creating OpenTunnel..."
+          PAIR_OUTPUT=$(opencode pair --remote --yes 2>&1) || {
+            echo "ERROR: opencode pair --remote failed:" >&2
+            echo "$PAIR_OUTPUT" >&2
+            exit 1
+          }
+          echo "$PAIR_OUTPUT"
+
+          # Extract the tunnel URL from the command output
+          URL=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz' | head -n1 || true)
+
+          if [ -z "$URL" ]; then
+            echo "ERROR: could not find an opentunnel.xyz URL in the output." >&2
+            echo "Full pair output was:" >&2
+            echo "$PAIR_OUTPUT" >&2
             exit 1
           fi
 
-          # 4) print the link clearly
           echo "========================================"
-          echo "OPENCODE IS READY"
+          echo "OPENCODE IS READY (OpenTunnel)"
           echo "URL:      $URL"
           echo "USERNAME: opencode"
           echo "PASSWORD: (the APP_PASSWORD secret = Anisha@@123)"
@@ -119,7 +87,7 @@ jobs:
           echo "::notice title=OpenCode URL::$URL"
 
           {
-            echo "## OpenCode tunnel"
+            echo "## OpenCode OpenTunnel"
             echo ""
             echo "- **URL:** $URL"
             echo "- **Username:** \`opencode\`"
@@ -128,16 +96,21 @@ jobs:
             echo "On iPhone: open the URL in Safari, then enter **opencode** / **Anisha@@123**."
           } >> "$GITHUB_STEP_SUMMARY"
 
-          # 5) keep alive, restart if either process dies
+          # Keep alive; if the tunnel drops, recreate it
           end=$(( $(date +%s) + ${MAX_HOURS:-2} * 3600 - 300 ))
           while [ "$(date +%s)" -lt "$end" ]; do
             if ! pgrep -f "opencode serve" >/dev/null; then
               echo "[$(date -u +%H:%M:%S)] opencode stopped — restarting"
               start_opencode || true
             fi
-            if ! pgrep -f "/tmp/cf tunnel" >/dev/null; then
-              echo "[$(date -u +%H:%M:%S)] cloudflared stopped — restarting"
-              if start_cloudflare; then
+            # The OpenTunnel connection is managed by the background server.
+            # If it drops, re-running pair --remote usually re-establishes it.
+            if ! pgrep -f "opentunnel" >/dev/null; then
+              echo "[$(date -u +%H:%M:%S)] tunnel may have dropped — re-pairing"
+              PAIR_OUTPUT=$(opencode pair --remote --yes 2>&1 || true)
+              NEW_URL=$(echo "$PAIR_OUTPUT" | grep -aoE 'https://[a-zA-Z0-9.-]+\.opentunnel\.xyz' | head -n1 || true)
+              if [ -n "$NEW_URL" ] && [ "$NEW_URL" != "$URL" ]; then
+                URL="$NEW_URL"
                 echo "NEW_SERVER_URL=$URL"
                 echo "::notice title=New OpenCode URL::$URL"
               fi
